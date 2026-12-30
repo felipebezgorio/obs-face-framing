@@ -1,5 +1,6 @@
 // End-to-end: runs the plugin inside a real libobs with a fake webcam.
-// usage: test_obs <OBS root> <plugin.dll> <plugin data dir> <face.jpg> <part>
+// usage: test_obs <OBS root> <plugin library> <plugin data dir> <face.jpg; .bmp outside Windows> <part>
+// OBS root: the folder with bin on Windows, /usr on Linux, OBS.app/Contents on macOS.
 // Parts are independent and may run in parallel, except perf and rate*, which need an idle PC:
 //   track       follows, stops at the edge, distant face, add/remove cycles
 //   scene       item crop, face gone
@@ -20,6 +21,13 @@
 // y, so the output's corners tell exactly which part of the camera is shown.
 #include <obs-module.h>
 #include <util/platform.h>
+#ifdef __linux__
+#include <X11/Xlib.h>
+#include <obs-nix-platform.h>
+#endif
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
 
 #include "image.hpp"
 
@@ -27,7 +35,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstdarg>
+#include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -108,10 +118,9 @@ static void grab()
 
 static void save_bmp(const char *name)
 {
-	BITMAPFILEHEADER fh = {0x4d42, 54 + (DWORD)shot.px.size(), 0, 0, 54};
-	BITMAPINFOHEADER ih = {40, W, -H, 1, 32, BI_RGB};
+	const uint32_t fields[] = {54 + (uint32_t)shot.px.size(), 0, 54, 40, (uint32_t)W, (uint32_t)-H, 1 | 32 << 16, 0, 0, 0, 0, 0, 0};
 	if (FILE *f = fopen(name, "wb")) {
-		fwrite(&fh, 14, 1, f), fwrite(&ih, 40, 1, f);
+		fwrite("BM", 2, 1, f), fwrite(fields, sizeof fields, 1, f);
 		fwrite(shot.px.data(), 1, shot.px.size(), f);
 		fclose(f);
 	}
@@ -148,9 +157,15 @@ static void check(bool ok, const char *fmt, ...)
 
 static double cpu_ms()
 {
+#ifdef _WIN32
 	FILETIME c, e, k, u;
 	GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
 	return ((((uint64_t)k.dwHighDateTime + u.dwHighDateTime) << 32) + (uint64_t)k.dwLowDateTime + u.dwLowDateTime) / 1e4;
+#else
+	rusage u;
+	getrusage(RUSAGE_SELF, &u);
+	return (u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1e3 + (u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e3;
+#endif
 }
 
 static double measure(double seconds, double *frame_ms)
@@ -567,10 +582,19 @@ static void test_points(obs_scene_t *scene, const std::string &root)
 	media.video_render = [](void *, gs_effect_t *) {};
 	obs_register_source_s(&media, offsetof(obs_source_info, filter_add));
 	obs_module_t *mod = nullptr;
+#if defined(_WIN32)
 	std::string dir = root + "/obs-plugins/64bit", data = root + "/data/obs-plugins/obs-transitions";
 	if (os_file_exists((root + "/core/obs-transitions/obs-transitions.dll").c_str())) // OBS 33
 		dir = root + "/core/obs-transitions", data = dir + "/data";
-	const int rc = obs_open_module(&mod, (dir + "/obs-transitions.dll").c_str(), data.c_str());
+	const std::string lib = dir + "/obs-transitions.dll";
+#elif defined(__APPLE__)
+	const std::string dir = root + "/PlugIns/obs-transitions.plugin/Contents", data = dir + "/Resources";
+	const std::string lib = dir + "/MacOS/obs-transitions";
+#else
+	const std::string lib = root + "/lib/x86_64-linux-gnu/obs-plugins/obs-transitions.so";
+	const std::string data = root + "/share/obs/obs-plugins/obs-transitions";
+#endif
+	const int rc = obs_open_module(&mod, lib.c_str(), data.c_str());
 	check(rc == MODULE_SUCCESS && obs_init_module(mod), "OBS's transitions load (code %d)", rc);
 	if (failures)
 		return;
@@ -797,9 +821,7 @@ int main(int argc, char **argv)
 	const std::string part = argv[5];
 	const std::string root = argv[1];
 	Image img;
-	wchar_t wide[1024];
-	MultiByteToWideChar(CP_ACP, 0, argv[4], -1, wide, 1024);
-	if (!img.load(wide))
+	if (!img.load(argv[4]))
 		return printf("cannot load image\n"), 2;
 
 	base_set_log_handler(
@@ -814,12 +836,20 @@ int main(int argc, char **argv)
 		nullptr);
 
 	printf("OBS %s\n", obs_get_version_string());
+#if defined(_WIN32)
+	const std::string effects = root + "/data/libobs/", graphics = root + "/bin/64bit/libobs-d3d11.dll"; // OBS 33 does not search PATH
+#pragma warning(disable : 4996)
+#elif defined(__APPLE__)
+	const std::string effects = root + "/Frameworks/libobs.framework/Resources/", graphics = root + "/Frameworks/libobs-opengl.dylib";
+#else
+	const std::string effects = root + "/share/obs/libobs/", graphics = "libobs-opengl.so.30";
+	obs_set_nix_platform(OBS_NIX_PLATFORM_X11_EGL);
+	obs_set_nix_platform_display(XOpenDisplay(nullptr));
+#endif
 	obs_startup("en-US", nullptr, nullptr);
-#pragma warning(suppress : 4996)
-	obs_add_data_path((root + "/data/libobs/").c_str());
+	obs_add_data_path(effects.c_str());
 	obs_video_info v = {};
-	const std::string d3d = root + "/bin/64bit/libobs-d3d11.dll"; // OBS 33 does not search PATH
-	v.graphics_module = d3d.c_str();
+	v.graphics_module = graphics.c_str();
 	v.fps_num = part == "rate30" ? 30 : 60, v.fps_den = 1;
 	v.base_width = v.output_width = W, v.base_height = v.output_height = H;
 	v.output_format = VIDEO_FORMAT_NV12, v.colorspace = VIDEO_CS_709, v.range = VIDEO_RANGE_PARTIAL;

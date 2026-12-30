@@ -1,0 +1,126 @@
+name: Build
+
+on:
+  push:
+    branches: [main, linux-macos]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FACE: deps/lfd/YuNet-6e55db2de7f008c093048cc69384d98780a60cb4/mobile/Android/FaceDetection/app/src/main/assets/test.jpg
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./fetch-deps.sh
+        shell: bash
+      - name: Oldest supported OBS, to link against
+        shell: bash
+        run: |
+          curl -fsSL -o obs.zip https://github.com/obsproject/obs-studio/releases/download/31.1.2/OBS-Studio-31.1.2-Windows-x64.zip
+          mkdir -p deps/obs-bin && 7z x -y -odeps/obs-bin obs.zip bin/64bit/obs.dll > /dev/null
+      - name: Build
+        shell: bash
+        run: bash .github/report.sh "Windows build" powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 -ObsBin "$(cygpath -w "$PWD/deps/obs-bin/bin/64bit")"
+      - shell: bash
+        run: bash .github/report.sh "Windows camera logic" build/test_framing.exe
+      - shell: bash
+        run: bash .github/report.sh "Windows detector" build/test_detector.exe "$FACE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: obs-face-framing-windows-x64
+          path: dist
+
+  linux:
+    runs-on: ubuntu-22.04 # old on purpose: the result also runs on newer systems
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -q && sudo apt-get install -qy ninja-build libsimde-dev imagemagick
+      - run: sh fetch-deps.sh
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          bash .github/report.sh "Linux build" cmake --build build
+          cmake --install build --strip --prefix dist
+          convert "$FACE" BMP3:face.bmp
+      - run: bash .github/report.sh "Linux camera logic" build/test_framing
+      - run: bash .github/report.sh "Linux detector" build/test_detector face.bmp
+      - run: |
+          so=dist/obs-face-framing/bin/64bit/obs-face-framing.so
+          bash .github/report.sh "Linux library" sh -c "ls -l $so; readelf -d $so | grep NEEDED; objdump -T $so | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1; nm -D --defined-only $so"
+          tar -C dist -czf obs-face-framing-linux-x86_64.tar.gz obs-face-framing
+      - uses: actions/upload-artifact@v4
+        with:
+          name: obs-face-framing-linux-x86_64
+          path: obs-face-framing-linux-x86_64.tar.gz
+
+  linux-obs:
+    needs: linux
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: obs-face-framing-linux-x86_64
+      - name: OBS from its official package source
+        run: |
+          sudo add-apt-repository -y ppa:obsproject/obs-studio
+          sudo apt-get install -qy obs-studio ninja-build libsimde-dev libx11-dev imagemagick xvfb libgl1-mesa-dri libegl1
+          tar xzf obs-face-framing-linux-x86_64.tar.gz
+      - run: sh fetch-deps.sh
+      - name: Build the test program
+        run: |
+          lib=$(ls /usr/lib/x86_64-linux-gnu/libobs.so* | head -1)
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOBS_LIB=$lib
+          bash .github/report.sh "Linux test program" cmake --build build --target test_obs
+          convert "$FACE" BMP3:face.bmp
+      - name: Run inside libobs
+        run: |
+          rc=0
+          for part in none track scene direct switch points; do
+            bash .github/report.sh "Linux OBS: $part" timeout 240 xvfb-run -a -s "-screen 0 1920x1080x24" build/test_obs /usr obs-face-framing/bin/64bit/obs-face-framing.so obs-face-framing/data face.bmp $part || rc=1
+          done
+          exit $rc
+
+  macos:
+    runs-on: macos-15
+    env:
+      OBS: 32.0.4
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install ninja simde
+      - run: sh fetch-deps.sh
+      - name: OBS
+        run: |
+          curl -fsSL -o obs.dmg https://github.com/obsproject/obs-studio/releases/download/$OBS/OBS-Studio-$OBS-macOS-Apple.dmg
+          hdiutil attach -quiet -nobrowse -mountpoint /tmp/obs obs.dmg
+          cp -R /tmp/obs/OBS.app /tmp/OBS.app
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
+            -DSIMDE_INCLUDE="$(brew --prefix)/include" -DOBS_LIB=/tmp/OBS.app/Contents/Frameworks/libobs.framework/Versions/A/libobs
+          bash .github/report.sh "macOS build" cmake --build build
+          cmake --install build --strip --prefix dist
+          codesign --force --sign - dist/obs-face-framing.plugin
+          sips -s format bmp "$FACE" --out face.bmp
+      - run: bash .github/report.sh "macOS camera logic" build/test_framing
+      - run: bash .github/report.sh "macOS detector" build/test_detector face.bmp
+      - run: bash .github/report.sh "macOS library" sh -c "find dist; lipo -archs dist/obs-face-framing.plugin/Contents/MacOS/obs-face-framing; otool -L dist/obs-face-framing.plugin/Contents/MacOS/obs-face-framing; codesign -dv dist/obs-face-framing.plugin"
+      - run: ditto -c -k --keepParent dist/obs-face-framing.plugin obs-face-framing-macos-universal.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: obs-face-framing-macos-universal
+          path: obs-face-framing-macos-universal.zip
+      - name: Run inside libobs
+        run: |
+          rc=0
+          for part in none track scene direct; do
+            bash .github/report.sh "macOS OBS: $part" perl -e 'alarm 240; exec @ARGV' build/test_obs /tmp/OBS.app/Contents dist/obs-face-framing.plugin/Contents/MacOS/obs-face-framing dist/obs-face-framing.plugin/Contents/Resources face.bmp $part || rc=1
+          done
+          exit $rc

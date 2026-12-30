@@ -1,5 +1,7 @@
-// Module entry. Built without /arch:AVX2, see cpu.cpp.
+// Module entry. Built without AVX2, see platform.cpp.
 #include <obs-module.h>
+
+#include "platform.hpp"
 
 static obs_module_t *module_ptr;
 
@@ -16,9 +18,6 @@ OBS_MODULE_USE_DEFAULT_LOCALE("obs-face-framing", "en-US")
 MODULE_EXPORT const char *obs_module_name(void) { return obs_module_text("FaceFraming"); }
 MODULE_EXPORT const char *obs_module_description(void) { return obs_module_text("Description"); }
 
-namespace ft {
-bool cpu_supported();
-}
 void register_face_framing_filter();
 
 bool obs_module_load(void)

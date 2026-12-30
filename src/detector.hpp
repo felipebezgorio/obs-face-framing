@@ -7,7 +7,7 @@
 
 namespace ft {
 
-// YuNet face detector on one CPU thread. Requires AVX2 and FMA.
+// YuNet face detector on one CPU thread. Requires cpu_supported().
 class Detector {
 public:
 	Detector();
@@ -19,7 +19,5 @@ private:
 	struct Impl;
 	std::unique_ptr<Impl> impl_;
 };
-
-bool cpu_supported();
 
 } // namespace ft

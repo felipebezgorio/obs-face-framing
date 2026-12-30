@@ -1,15 +1,16 @@
 // Accuracy on a pasted face, and single-thread speed.
 #include "../src/detector.hpp"
+#include "../src/platform.hpp"
 #include "image.hpp"
 
 #include <chrono>
 #include <cstdio>
 
-int wmain(int argc, wchar_t **argv)
+int main(int argc, char **argv)
 {
 	Image img;
 	if (argc < 2 || !img.load(argv[1]))
-		return printf("usage: test_detector face.jpg\n"), 2;
+		return printf("usage: test_detector <face.jpg; .bmp outside Windows>\n"), 2;
 	if (!ft::cpu_supported())
 		return printf("no AVX2\n"), 2;
 

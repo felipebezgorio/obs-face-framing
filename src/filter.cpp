@@ -7,16 +7,12 @@
 #include <obs-module.h>
 #include <util/platform.h>
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#include <intrin.h>
-#include <pmmintrin.h>
-
 #include "detector.hpp"
+#include "platform.hpp"
 
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstring>
 #include <exception>
 #include <mutex>
@@ -341,13 +337,8 @@ private:
 
 	void work()
 	{
-		SetThreadDescription(GetCurrentThread(), L"face-framing detector");
-		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-		_MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
-		_MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
-
-		// GetThreadTimes() counts whole scheduler ticks, too coarse for short bursts.
-		const uint64_t tsc0 = __rdtsc(), ns0 = os_gettime_ns();
+		ft::setup_detector_thread();
+		const ft::ThreadCpu cpu;
 		std::unique_ptr<ft::Detector> detector;
 		std::vector<uint8_t> bgr;
 		for (;;) {
@@ -355,10 +346,7 @@ private:
 				std::unique_lock<std::mutex> l(mutex_);
 				wake_.wait(l, [this] { return quit_ || state_.load() == State::Working; });
 				if (quit_) {
-					ULONG64 cycles = 0;
-					QueryThreadCycleTime(GetCurrentThread(), &cycles);
-					cpu_ms_ = cycles * ((os_gettime_ns() - ns0) / 1e6) /
-						  std::max<uint64_t>(1, __rdtsc() - tsc0);
+					cpu_ms_ = cpu.ms();
 					return;
 				}
 			}
