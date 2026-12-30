@@ -1,0 +1,123 @@
+#include "color.effect"
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+
+uniform float2 mul_val;
+uniform float2 add_val;
+uniform float2 tap; // spacing of the Detect samples, in uv
+uniform float multiplier;
+
+sampler_state linearClamp {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSCrop(VertData v_in)
+{
+	VertData vert_out;
+	vert_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv  = v_in.uv * mul_val + add_val;
+	return vert_out;
+}
+
+/* Transparent beyond the camera image: only happens where a scene crop hides it. */
+float4 fetch(float2 uv)
+{
+	float2 inside = step(0.0, uv) * step(uv, 1.0);
+	return image.Sample(linearClamp, uv) * (inside.x * inside.y);
+}
+
+float4 PSDraw(VertData v_in) : TARGET
+{
+	return fetch(v_in.uv);
+}
+
+float4 PSMultiply(VertData v_in) : TARGET
+{
+	float4 rgba = fetch(v_in.uv);
+	rgba.rgb *= multiplier;
+	return rgba;
+}
+
+float4 tonemap(float4 rgba)
+{
+	rgba.rgb = rec709_to_rec2020(rgba.rgb);
+	rgba.rgb = reinhard(rgba.rgb);
+	rgba.rgb = rec2020_to_rec709(rgba.rgb);
+	return rgba;
+}
+
+float4 PSTonemap(VertData v_in) : TARGET
+{
+	return tonemap(fetch(v_in.uv));
+}
+
+float4 PSMultiplyTonemap(VertData v_in) : TARGET
+{
+	float4 rgba = fetch(v_in.uv);
+	rgba.rgb *= multiplier;
+	return tonemap(rgba);
+}
+
+/* 3x3 bilinear taps: a clean ~6x reduction for the face detector */
+float4 PSDetect(VertData v_in) : TARGET
+{
+	float3 sum = float3(0.0, 0.0, 0.0);
+	for (int y = -1; y <= 1; y++) {
+		for (int x = -1; x <= 1; x++)
+			sum += image.SampleLevel(linearClamp, v_in.uv + float2(x, y) * tap, 0.0).rgb;
+	}
+	return float4(sum / 9.0, 1.0);
+}
+
+technique Draw
+{
+	pass
+	{
+		vertex_shader = VSCrop(v_in);
+		pixel_shader  = PSDraw(v_in);
+	}
+}
+
+technique DrawMultiply
+{
+	pass
+	{
+		vertex_shader = VSCrop(v_in);
+		pixel_shader  = PSMultiply(v_in);
+	}
+}
+
+technique DrawTonemap
+{
+	pass
+	{
+		vertex_shader = VSCrop(v_in);
+		pixel_shader  = PSTonemap(v_in);
+	}
+}
+
+technique DrawMultiplyTonemap
+{
+	pass
+	{
+		vertex_shader = VSCrop(v_in);
+		pixel_shader  = PSMultiplyTonemap(v_in);
+	}
+}
+
+technique Detect
+{
+	pass
+	{
+		vertex_shader = VSCrop(v_in);
+		pixel_shader  = PSDetect(v_in);
+	}
+}
